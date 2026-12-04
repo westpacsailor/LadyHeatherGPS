@@ -1897,52 +1897,56 @@ int date;
 }
 
 
+char *nmea_ddmm(double angle, int deg_width)
+{
+static char s[256];
+double scale;
+double mins;
+long long units;
+long deg;
+int decimals;
+
+   // Format an angle in degrees as NMEA dddmm.mmm with leading zeros.
+   // The angle is rounded to the output precision in minutes BEFORE
+   // being split into degrees and minutes, so a value like 59.99996
+   // minutes carries into the degrees instead of printing as "60.000".
+
+   decimals = (echo_fmt & ECHO_LLA) ? 4 : 3;
+   scale = (decimals == 4) ? 10000.0 : 1000.0;
+
+   units = (long long) floor(fabs(angle) * 60.0 * scale + 0.5);  // whole output units of minutes
+   deg = (long) (units / (long long) (60.0 * scale));
+   mins = (double) (units - (long long) deg * (long long) (60.0 * scale)) / scale;
+
+   sprintf(s, "%0*ld%0*.*f", deg_width, deg, decimals+3, decimals, mins);
+   return &s[0];
+}
+
 char *nmea_lat()
 {
 static char s[256];
-double val;
-int deg;
 char c;
 
-   // return latitude as a NMEA format string
+   // return latitude as a NMEA format string: ddmm.mmm,N
 
    if(lat < 0.0) c = 'S';
    else          c = 'N';
 
-   val = fabs(lat) * 180.0 / PI;
-   deg = (int) val;
-   val -= (double) deg;        // fractional degrees
-   val *= 60.0;                // fractional minutes
-   val += (double) (deg*100);  // NMEA location
-
-   s[0] = 0;
-   if(echo_fmt & ECHO_LLA) sprintf(s, "%.4f,%c", val,c);
-   else                    sprintf(s, "%.3f,%c", val,c);
+   sprintf(s, "%s,%c", nmea_ddmm(lat * 180.0 / PI, 2), c);
    return &s[0];
 }
 
 char *nmea_lon()
 {
 static char s[256];
-double val;
-int deg;
 char c;
 
-   // return longitude as a NMEA format string
+   // return longitude as a NMEA format string: dddmm.mmm,E
 
-   s[0] = 0;
    if(lon < 0.0) c = 'W';
    else          c = 'E';
 
-   val = fabs(lon) * 180.0 / PI;
-   deg = (int) val;
-   val -= (double) deg;        // fractional degrees
-   val *= 60.0;                // fractional minutes
-   val += (double) (deg*100);  // NMEA location
-   
-
-   if(echo_fmt & ECHO_LLA) sprintf(s, "%.4f,%c", val,c);
-   else                    sprintf(s, "%.3f,%c", val,c);
+   sprintf(s, "%s,%c", nmea_ddmm(lon * 180.0 / PI, 3), c);
    return &s[0];
 }
 
