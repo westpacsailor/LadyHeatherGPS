@@ -19474,7 +19474,7 @@ char *comma;
    if(arg[0]) {  // device name given
       strncpy(com[port].com_dev, &arg[0], sizeof(com[port].com_dev));  
 
-      for(i=strlen(com[port].com_dev)-1; i>=0; i++) {  // trim trailing scuzz
+      for(i=strlen(com[port].com_dev)-1; i>=0; i--) {  // trim trailing scuzz
          if     (com[port].com_dev[i] == 0x0A) com[port].com_dev[i] = 0;
          else if(com[port].com_dev[i] == 0x0D) com[port].com_dev[i] = 0;
          else if(com[port].com_dev[i] == ' ')  com[port].com_dev[i] = 0;
@@ -19520,7 +19520,7 @@ int i;
       strncpy(com[port].IP_addr, &arg[0], sizeof(com[port].IP_addr)-1);  
       com[port].IP_addr[sizeof(com[port].IP_addr)-1] = 0;
 
-      for(i=strlen(com[port].IP_addr)-1; i>=0; i++) {  // trim trailing scuzz
+      for(i=strlen(com[port].IP_addr)-1; i>=0; i--) {  // trim trailing scuzz
          if     (com[port].IP_addr[i] == 0x0A) com[port].IP_addr[i] = 0;
          else if(com[port].IP_addr[i] == 0x0D) com[port].IP_addr[i] = 0;
          else if(com[port].IP_addr[i] == ' ')  com[port].IP_addr[i] = 0;
