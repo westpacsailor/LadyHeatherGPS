@@ -1782,7 +1782,7 @@ int i;
 #define ECHO_SECS  0x0001     // times to seconds (default)
 #define ECHO_HSECS 0x0002     // times to hundreths of a second (default = seconds)
 #define ECHO_MSECS 0x0004     // times to msecs (default = seconds)
-#define ECHO_LLA   0x0080     // lat/lon to 4 decimals (default=3 decimals)
+#define ECHO_LLA   0x0080     // lat/lon minutes to 4 decimals (on by default, else 3 decimals)
 
 #define ECHO_ZDA   0x0100     // which NMEA messages to generate
 #define ECHO_VTG   0x0200
@@ -1791,7 +1791,7 @@ int i;
 #define ECHO_GSA   0x1000
 #define ECHO_GSV   0x2000
 
-int echo_fmt = (ECHO_HSECS | (ECHO_RMC | ECHO_GGA | ECHO_GSA | ECHO_GSV));  // flags to control NMEA echo data type and resolution
+int echo_fmt = (ECHO_HSECS | ECHO_LLA | (ECHO_RMC | ECHO_GGA | ECHO_GSA | ECHO_GSV));  // flags to control NMEA echo data type and resolution
 
 
 DATA_SIZE average_dop()
