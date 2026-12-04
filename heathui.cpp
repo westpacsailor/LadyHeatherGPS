@@ -19627,6 +19627,10 @@ char *comma;
 //sprintf(debug_text, "otcpp%s", out);
       return config_tcpip_device(port, out);
    }
+   else if((tolower(out[0]) == 'l') && (tolower(out[1]) == 'i') && (tolower(out[2]) == 's') &&
+           (tolower(out[3]) == 't') && (tolower(out[4]) == 'e') && (tolower(out[5]) == 'n') && (out[6] == 0)) {
+      return config_tcpip_device(port, out);  // "listen" - TCP server on the default port
+   }
    else if(isdigit(c) && strchr(out, '.')) { // a dotted IP address
 //sprintf(debug_text, "otcpd%s", out);
       return config_tcpip_device(port, out);

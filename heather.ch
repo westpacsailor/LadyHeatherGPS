@@ -428,6 +428,8 @@ EXTERN char *unit_file_name;  // base name of files to write (based upon receive
    #include <netdb.h> 
    #include <libgen.h>
    #include <poll.h>
+   #include <signal.h>
+   #include <errno.h>
    #ifdef USE_PPS
    #include <sys/timepps.h>
    #endif

@@ -9518,10 +9518,6 @@ BOOL Win32Exec(LPSTR lpCmdLine, BOOL bWait)
 #else // __linux__  __MACH__  __FreeBSD__ OS dependent I/O routines
 
 
-struct addrinfo hints = { 0 };  // for TCP/IP connection
-struct addrinfo *res;
-
-
 void outp(unsigned port, unsigned val)
 {
    // place holder for doing fan control via I/O port bits
@@ -9579,11 +9575,398 @@ void SendBreak(unsigned port)
 }
 
 
+//
+//  TCP/IP support (Linux / macOS / FreeBSD)
+//
+//  A port whose IP address is "host:port" (or "[v6addr]:port" or "v6addr;port")
+//  is a TCP client.  The connect is non-blocking with a timeout, and a lost or
+//  failed connection is retried every TCP_RETRY_MSECS instead of hanging or
+//  exiting Heather.
+//
+//  A port whose IP address is "listen" or "listen:port" is a TCP server.
+//  Up to TCP_MAX_CLIENTS clients can connect, and each one gets a copy of
+//  everything that is sent to the port.  Data received from clients is
+//  discarded.  A client that cannot keep up, or that closes its connection,
+//  is dropped without affecting the other clients.
+//
+
+#define TCP_NONE   0               // tcp_mode[] values
+#define TCP_CLIENT 1
+#define TCP_SERVER 2
+
+#define TCP_MAX_CLIENTS      8     // max simultaneous clients in server mode
+#define TCP_CONNECT_MSECS    3000  // client connect() timeout
+#define TCP_RETRY_MSECS      15000.0  // retry interval for failed connects / listens
+#define TCP_DEFAULT_PORT     45000 // default port for client mode
+#define TCP_DEFAULT_LISTEN   10110 // default port for server mode (NMEA over TCP)
+
+// status messages go to stdout,  flushed so they show up in a redirected log right away
+#define TCP_LOG(...) do { printf(__VA_ARGS__); fflush(stdout); } while(0)
+
+#ifdef MSG_NOSIGNAL
+   #define TCP_SEND_FLAGS (MSG_NOSIGNAL | MSG_DONTWAIT)
+#else
+   #define TCP_SEND_FLAGS (MSG_DONTWAIT)   // macOS: SIGPIPE is ignored instead
+#endif
+
+int tcp_mode[NUM_COM_PORTS];             // TCP_NONE, TCP_CLIENT, TCP_SERVER
+int tcp_was_connected[NUM_COM_PORTS];    // client port has connected at least once
+double tcp_retry_time[NUM_COM_PORTS];    // when to retry a failed connect/listen
+int tcp_client_fd[NUM_COM_PORTS][TCP_MAX_CLIENTS];  // server mode client sockets (-1 = unused)
+int tcp_client_init;                     // flag set once tcp_client_fd[] has been set to -1
+long xmit_count[NUM_COM_PORTS];          // number of chars in each port's xmit_buffer
+
+
+void tcp_init_tables()
+{
+int port, i;
+
+   // one-time init of the TCP state tables and SIGPIPE handling
+   if(tcp_client_init) return;
+   tcp_client_init = 1;
+
+   for(port=0; port<NUM_COM_PORTS; port++) {
+      for(i=0; i<TCP_MAX_CLIENTS; i++) tcp_client_fd[port][i] = (-1);
+   }
+
+   // A write to a socket whose peer has closed must not kill the program
+   signal(SIGPIPE, SIG_IGN);
+}
+
+void tcp_set_nonblocking(int fd)
+{
+int x;
+
+   x = fcntl(fd, F_GETFL, 0);
+   if(x < 0) x = 0;
+   fcntl(fd, F_SETFL, x | O_NONBLOCK);
+
+   #ifdef SO_NOSIGPIPE   // macOS / FreeBSD
+      x = 1;
+      setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &x, sizeof(x));
+   #endif
+}
+
+int tcp_is_listen_addr(char *s)
+{
+   // returns true if the IP address string is "listen" or "listen:port"
+   if(s == 0) return 0;
+   if(strlen(s) < 6) return 0;
+   if(tolower(s[0]) != 'l') return 0;
+   if(tolower(s[1]) != 'i') return 0;
+   if(tolower(s[2]) != 's') return 0;
+   if(tolower(s[3]) != 't') return 0;
+   if(tolower(s[4]) != 'e') return 0;
+   if(tolower(s[5]) != 'n') return 0;
+   if(s[6] && (s[6] != ':')) return 0;
+   return 1;
+}
+
+void tcp_close_clients(unsigned port)
+{
+int i;
+
+   // close all server mode client connections on a port
+   if(port >= NUM_COM_PORTS) return;
+   tcp_init_tables();
+
+   for(i=0; i<TCP_MAX_CLIENTS; i++) {
+      if(tcp_client_fd[port][i] >= 0) {
+         close(tcp_client_fd[port][i]);
+         tcp_client_fd[port][i] = (-1);
+      }
+   }
+}
+
+void tcp_drop_client(unsigned port, int i, const char *why)
+{
+   if(port >= NUM_COM_PORTS) return;
+   if((i < 0) || (i >= TCP_MAX_CLIENTS)) return;
+   if(tcp_client_fd[port][i] < 0) return;
+
+   TCP_LOG("tcp[%d]: dropping client %d (%s)\n", port, i, why);
+   close(tcp_client_fd[port][i]);
+   tcp_client_fd[port][i] = (-1);
+}
+
+void tcp_connection_lost(unsigned port, const char *why)
+{
+   // A client mode connection failed or was lost.  Close the socket and
+   // retry later.  com_running stays at TCPIP_RUNNING so the port stays in use.
+   if(port >= NUM_COM_PORTS) return;
+
+   if(com[port].com_fd >= 0) {
+      TCP_LOG("tcp[%d]: connection to %s lost (%s), will retry\n", port, com[port].IP_addr, why);
+      close(com[port].com_fd);
+   }
+   com[port].com_fd = (-1);
+   com[port].rcv_byte_count = 0;
+   com[port].next_rcv_byte = 0;
+   xmit_count[port] = 0;
+   tcp_retry_time[port] = GetMsecs() + TCP_RETRY_MSECS;
+}
+
+void tcp_accept_clients(unsigned port)
+{
+int fd;
+int i;
+
+   // accept any pending client connections on a listening port (non-blocking)
+   if(port >= NUM_COM_PORTS) return;
+   if(tcp_mode[port] != TCP_SERVER) return;
+   if(com[port].com_fd < 0) return;
+
+   while(1) {
+      fd = accept(com[port].com_fd, 0, 0);
+      if(fd < 0) break;   // no more pending connections (or a transient error)
+
+      for(i=0; i<TCP_MAX_CLIENTS; i++) {
+         if(tcp_client_fd[port][i] < 0) break;
+      }
+      if(i >= TCP_MAX_CLIENTS) {  // all slots in use, turn the client away
+         TCP_LOG("tcp[%d]: too many clients, connection refused\n", port);
+         close(fd);
+         continue;
+      }
+
+      tcp_set_nonblocking(fd);
+      tcp_client_fd[port][i] = fd;
+      TCP_LOG("tcp[%d]: client %d connected\n", port, i);
+   }
+}
+
+int tcp_open_server(unsigned port)
+{
+char *s;
+int portno;
+int fd;
+int on;
+struct sockaddr_in6 sa6;
+struct sockaddr_in sa4;
+
+   // Create a non-blocking listening socket.  Returns 1 if OK,  0 if not
+   // (in which case it will be retried later).
+   if(port >= NUM_COM_PORTS) return 0;
+
+   portno = TCP_DEFAULT_LISTEN;
+   s = strchr(com[port].IP_addr, ':');
+   if(s && s[1]) portno = atoi(s+1);
+   if((portno <= 0) || (portno > 65535)) portno = TCP_DEFAULT_LISTEN;
+
+   // try a dual stack IPv6 socket first (also accepts IPv4 clients)
+   fd = socket(AF_INET6, SOCK_STREAM, 0);
+   if(fd >= 0) {
+      on = 1;
+      setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+      on = 0;
+      setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on));
+
+      memset(&sa6, 0, sizeof(sa6));
+      sa6.sin6_family = AF_INET6;
+      sa6.sin6_addr = in6addr_any;
+      sa6.sin6_port = htons((unsigned short) portno);
+      if((bind(fd, (struct sockaddr *) &sa6, sizeof(sa6)) < 0) || (listen(fd, 4) < 0)) {
+         close(fd);
+         fd = (-1);
+      }
+   }
+
+   if(fd < 0) {  // fall back to IPv4 only
+      fd = socket(AF_INET, SOCK_STREAM, 0);
+      if(fd >= 0) {
+         on = 1;
+         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+
+         memset(&sa4, 0, sizeof(sa4));
+         sa4.sin_family = AF_INET;
+         sa4.sin_addr.s_addr = htonl(INADDR_ANY);
+         sa4.sin_port = htons((unsigned short) portno);
+         if((bind(fd, (struct sockaddr *) &sa4, sizeof(sa4)) < 0) || (listen(fd, 4) < 0)) {
+            TCP_LOG("tcp[%d]: could not listen on port %d: %s (will retry)\n", port, portno, strerror(errno));
+            close(fd);
+            fd = (-1);
+         }
+      }
+   }
+
+   if(fd < 0) {
+      com[port].com_fd = (-1);
+      tcp_retry_time[port] = GetMsecs() + TCP_RETRY_MSECS;
+      return 0;
+   }
+
+   tcp_set_nonblocking(fd);
+   com[port].com_fd = fd;
+   com[port].port_used = 3;  // port open for TCP/IP
+   TCP_LOG("tcp[%d]: listening on port %d\n", port, portno);
+   return 1;
+}
+
+int tcp_connect_one(struct addrinfo *ai)
+{
+int fd;
+int err;
+socklen_t len;
+struct pollfd pfd;
+
+   // Try to connect to one address with a timeout.  Returns the connected
+   // non-blocking socket,  or -1 if the connect failed.
+   fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+   if(fd < 0) return (-1);
+
+   tcp_set_nonblocking(fd);
+
+   if(connect(fd, ai->ai_addr, ai->ai_addrlen) < 0) {
+      if(errno != EINPROGRESS) {
+         close(fd);
+         return (-1);
+      }
+
+      pfd.fd = fd;
+      pfd.events = POLLOUT;
+      pfd.revents = 0;
+      do {
+         err = poll(&pfd, 1, TCP_CONNECT_MSECS);
+      } while((err < 0) && (errno == EINTR));
+      if(err <= 0) {  // timeout or poll() error
+         close(fd);
+         return (-1);
+      }
+
+      err = 0;
+      len = sizeof(err);
+      if(getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0) err = errno;
+      if(err) {
+         close(fd);
+         return (-1);
+      }
+   }
+
+   return fd;
+}
+
+int tcp_open_client(unsigned port)
+{
+int portno;
+char ip_string[512];
+char port_string[80];
+char *s,*eb;
+int gai_err;
+struct addrinfo hints;
+struct addrinfo *res, *ai;
+int fd;
+
+   // Establish a TCPIP connection to a remote device server.
+   // Returns 1 if connected,  0 if not (in which case it will be retried later).
+   if(port >= NUM_COM_PORTS) return 0;
+
+   portno = TCP_DEFAULT_PORT;
+   memset(&hints, 0, sizeof(hints));
+   hints.ai_family = AF_UNSPEC;
+   hints.ai_socktype = SOCK_STREAM;
+
+   strncpy(ip_string, com[port].IP_addr, sizeof(ip_string)-1);
+   ip_string[sizeof(ip_string)-1] = 0;
+
+   // see if this is a bracketed IPv6 address
+   eb = strstr(ip_string, "]");
+   if(eb && (ip_string[0] == '[')) {  // bracketed IPv6 address
+      // remove the brackets and leave a zero terminated address
+      *eb = 0;
+      memmove(ip_string, ip_string+1, eb-ip_string);
+      s = strstr(eb+1, ":"); // check for the : after the ]
+      hints.ai_family = AF_INET6;
+   }
+   else {  // see if IPv6 is forced by the ';' port number separator
+      s = strstr(ip_string, ";");
+      if(s) hints.ai_family = AF_INET6;
+      else  s = strstr(ip_string, ":");
+   }
+
+   if(s) {  // we have a port number string
+      *s = 0;                         // chop off the port number string
+      if(*(s+1)) portno = atoi(s+1);  // get the port number as an integer
+   }
+   if((portno <= 0) || (portno > 65535)) portno = TCP_DEFAULT_PORT;
+   sprintf(port_string, "%d", portno);
+
+   res = 0;
+   gai_err = getaddrinfo(ip_string, port_string, &hints, &res);
+   if(gai_err) {
+      TCP_LOG("tcp[%d]: could not get IP addr info:%s  port:%s. err=%d (%s)\n", port, ip_string, port_string, gai_err, gai_strerror(gai_err));
+      if((port == RCVR_PORT) && (tcp_was_connected[port] == 0)) {  // the old behaviour for the receiver port
+         com[port].process_com = 0;
+         com[port].usb_port = 0;
+         com[port].com_port = 0;
+         com[port].com_error |= INIT_ERR;
+         tcp_mode[port] = TCP_NONE;
+         com[port].com_fd = (-1);
+         return 0;
+      }
+      tcp_connection_lost(port, "address lookup failed");
+      return 0;
+   }
+
+   fd = (-1);
+   for(ai=res; ai; ai=ai->ai_next) {  // try every address that the name resolves to
+      fd = tcp_connect_one(ai);
+      if(fd >= 0) break;
+   }
+   freeaddrinfo(res);
+
+   if(fd < 0) {
+      TCP_LOG("tcp[%d]: could not connect to %s port %s\n", port, ip_string, port_string);
+      if((port == RCVR_PORT) && (tcp_was_connected[port] == 0)) {  // keep the old startup behaviour
+         error_exit(20002, "ERROR connecting to IP socket.");
+      }
+      tcp_connection_lost(port, "connect failed");
+      return 0;
+   }
+
+   TCP_LOG("tcp[%d]: connected to %s port %s\n", port, ip_string, port_string);
+   com[port].com_fd = fd;
+   com[port].port_used = 3;  // port open for TCP/IP
+   com[port].rcv_byte_count = 0;
+   com[port].next_rcv_byte = 0;
+   xmit_count[port] = 0;
+   if(tcp_was_connected[port] && (port == RCVR_PORT)) first_request = 1;  // reconnected to the receiver
+   tcp_was_connected[port] = 1;
+   return 1;
+}
+
+void tcp_service(unsigned port)
+{
+   // Retry a failed client connect or server listen when it is time,  and
+   // accept new server mode clients.
+   if(port >= NUM_COM_PORTS) return;
+   if(tcp_mode[port] == TCP_NONE) return;
+
+   if(com[port].com_fd < 0) {
+      if(GetMsecs() < tcp_retry_time[port]) return;
+      if(tcp_mode[port] == TCP_SERVER) tcp_open_server(port);
+      else                             tcp_open_client(port);
+      if(com[port].com_fd < 0) return;
+   }
+
+   if(tcp_mode[port] == TCP_SERVER) tcp_accept_clients(port);
+}
+
+
 void kill_com(unsigned port, int why)
 {
    // close the serial communications device
    if(port >= NUM_COM_PORTS) return;
    com[port].port_used = 1;   // port has been closed
+   xmit_count[port] = 0;
+
+   if(tcp_mode[port] != TCP_NONE) {  // TCP/IP port: close any clients,  don't do serial port stuff
+      tcp_close_clients(port);
+      tcp_mode[port] = TCP_NONE;
+      if(com[port].com_fd >= 0) close(com[port].com_fd);
+      com[port].com_fd = (-1);
+      com[port].com_running = (-11); //NOT_RUNNING;
+      return;
+   }
 
    if(com[port].com_fd < 0) return;
 
@@ -9597,118 +9980,31 @@ void kill_com(unsigned port, int why)
 
 void init_tcpip(unsigned port)
 {
-static int portno = 45000;
-static int use_v6 = 0;
-char ip_string[512];
-char port_string[80];
-char *s,*eb;
-int x;
-int gai_err;
-int af_given;
-
-   // establish a TCPIP connection to a remote device server
+   // open a TCP/IP port in client or server ("listen") mode
    if(port >= NUM_COM_PORTS) return;
-portno = 45000;
-use_v6 = 0;
+   tcp_init_tables();
 
-printf("init tcpip[%d] to %s\n", port, com[port].IP_addr);  // zork - show_debug_info
-   strcpy(ip_string, com[port].IP_addr);
+   TCP_LOG("init tcpip[%d] to %s\n", port, com[port].IP_addr);
+   com[port].com_fd = (-1);
+   xmit_count[port] = 0;
 
-   //see if this is a bracketed IPv6 address
-   eb = strstr(ip_string, "]");
-   if(eb && (ip_string[0]=='[')) { //bracketed IPv6 address. 
-printf("bracketed IPv6 address\n");      // zork - show_debug_info
-      //Remove the brackets and leave a zero terminated address.
-      *eb=0;
-      memmove(ip_string,ip_string+1,eb-ip_string);
-      //check for the : after the ]
-      s = strstr(eb+1, ":");
-      use_v6 = 1;
-      af_given = 1;
-   } else { // see if IPv6 is forced by the ';' portnumber separator
-      s = strstr(ip_string, ";");
-      if(s) {  // IPv6 address detected
-         use_v6 = 1;
-         af_given = 1;
+   if(tcp_is_listen_addr(com[port].IP_addr)) {
+      tcp_mode[port] = TCP_SERVER;
+      tcp_retry_time[port] = 0.0;
+      tcp_open_server(port);
+   }
+   else {
+      tcp_mode[port] = TCP_CLIENT;
+      if(tcp_was_connected[port] && (GetMsecs() < tcp_retry_time[port])) {
+         // A re-init (such as the receive timeout recovery) while a lost
+         // connection is waiting to be retried: leave the retry to
+         // tcp_service() so that an unreachable host does not block for
+         // the connect timeout more often than every TCP_RETRY_MSECS.
+         return;
       }
-      else {   // no ';' - assume IPv4 (we try that first)
-         s = strstr(ip_string, ":");
-         use_v6 = 0; // This sets the default address space.
-         af_given = 0;
-      }
+      tcp_retry_time[port] = 0.0;
+      tcp_open_client(port);
    }
-
-
-   if(s) {  // we have a port number string
-      *s = 0;                         // chop off the port number string
-      if(*(s+1)) portno = atoi(s+1);  // get the port number as an integer
-   }
-   if(portno < 0) portno = 45000;
-   sprintf(port_string, "%d", portno);
-printf("ip:%s  port:%s  use_v6:%d\n", ip_string, port_string, use_v6); // zork - show_debug_info
-
-   retry_resolve:
-   if(use_v6) hints.ai_family = AF_INET6;
-   else       hints.ai_family = AF_INET;
-   hints.ai_socktype = SOCK_STREAM;
-
-   //see if we can get an address in the chosen family
-   gai_err = getaddrinfo(ip_string, port_string, &hints, &res);
-   if(gai_err && !af_given) {
-        //we could not get an address in the default address space.
-        //try the other address space
-printf("No address in the chosen ai_family, trying the other.\n");  // zork - show_debug_info
-        use_v6 = !use_v6;
-        af_given = 1;
-        if(use_v6) hints.ai_family = AF_INET6;
-        else       hints.ai_family = AF_INET;
-        gai_err = getaddrinfo(ip_string, port_string, &hints, &res);
-   }
-
-   if(gai_err) {
-printf("ERROR, could not get IP addr info:%s  port:%s. err=%d (%s)\n", ip_string, port_string, gai_err, gai_strerror(gai_err));
-      com[port].process_com = 0;
-      com[port].usb_port = 0;
-      com[port].com_port = 0; 
-      com[port].com_error |= INIT_ERR;
-      return;                 
-   }                          
-                              
-   com[port].com_fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-   if(com[port].com_fd < 0) {
-      if(!af_given) { // The local machine can not handle this address family. Try the other address family.
-        use_v6 = !use_v6;
-        af_given = 1;
-        close(com[port].com_fd);
-        com[port].com_fd = (-1);
-        goto retry_resolve;
-      }
-      error_exit(20000, "ERROR could not open IP socket");
-   }
-printf("%s socket opened!\n", use_v6?"IPv6":"IPv4");
-printf("Attempting to connect() to socket\n");
-
-   if(connect(com[port].com_fd, res->ai_addr, res->ai_addrlen) < 0) {
-      if(!af_given) {
-        // we can not connect using that address family. Try the other.
-        // this happens when the machine has link local IPv6 or IPv4 only, and we are trying
-        // to reach a remote IPv6/IPv4 address. In this case we get an immediate error,
-        // and can retry using the other protocol if the other address is dual-stacked.
-        use_v6 = !use_v6;
-        af_given = 1;
-        close(com[port].com_fd);
-        com[port].com_fd = (-1);
-        goto retry_resolve;
-      }
-
-      error_exit(20002, "ERROR connecting to IP socket.");
-   }
-
-printf("connected!\n");
-   x = fcntl(com[port].com_fd, F_GETFL, 0);
-   fcntl(com[port].com_fd, F_SETFL, x | O_NONBLOCK);
-   com[port].port_used = 3;  // port open for TCP/IP
-printf("set ip connection to non-blocking\n");   
 }
 
 
@@ -9891,6 +10187,8 @@ if((port == RCVR_PORT) && (rcvr_type == TIDE_RCVR) && (enable_terminal == 0)) {
       return sim_kbd_check();
    }
 
+   if(tcp_mode[port] != TCP_NONE) tcp_service(port);  // retry lost connections, accept clients
+
    if(com[port].com_fd < 0) return 0;
 
    if(com[port].com_error & RCV_ERR) {
@@ -9902,13 +10200,33 @@ if((port == RCVR_PORT) && (rcvr_type == TIDE_RCVR) && (enable_terminal == 0)) {
    com[port].rcv_byte_count = 0;
    com[port].next_rcv_byte = 0;
 
+   if(tcp_mode[port] == TCP_SERVER) {  // read and discard anything the clients send,  drop closed clients
+      int i;
+      for(i=0; i<TCP_MAX_CLIENTS; i++) {
+         if(tcp_client_fd[port][i] < 0) continue;
+         flag = recv(tcp_client_fd[port][i], &com[port].rcv_buffer[0], RCV_BUF_SIZE, MSG_DONTWAIT);
+         if(flag == 0) tcp_drop_client(port, i, "closed by client");
+         else if((flag < 0) && (errno != EAGAIN) && (errno != EWOULDBLOCK) && (errno != EINTR)) {
+            tcp_drop_client(port, i, strerror(errno));
+         }
+      }
+      return 0;
+   }
+
    if(1 || (com[port].com_port != 0) || (com[port].usb_port != 0)) {  // zork COM port in use: read bytes from serial port
       flag = read(com[port].com_fd, &com[port].rcv_buffer[0], RCV_BUF_SIZE);
       if(flag < 0) {  // !!!! error or no serial data available - we should check errno()
+         if((tcp_mode[port] == TCP_CLIENT) && (errno != EAGAIN) && (errno != EWOULDBLOCK) && (errno != EINTR)) {
+            tcp_connection_lost(port, strerror(errno));
+         }
          com[port].rcv_byte_count = 0;
          return 0;
       }
       else {
+         if((flag == 0) && (tcp_mode[port] == TCP_CLIENT)) {  // EOF: the server closed the connection
+            tcp_connection_lost(port, "closed by server");
+            return 0;
+         }
          com[port].rcv_byte_count = flag;
          if(com[port].rcv_byte_count == 0) return FALSE;  // no serial port data is available
       }
@@ -9954,9 +10272,21 @@ if((port == RCVR_PORT) && (rcvr_type == TIDE_RCVR) && (enable_terminal == 0)) {
    com[port].rcv_byte_count = 0;
    com[port].next_rcv_byte = 0;
 
+   if(tcp_mode[port] == TCP_SERVER) return 0;  // server mode ports do not receive data
+
    while(com[port].rcv_byte_count == 0) {  // wait until we have a character
       if(1 || (com[port].com_port != 0) || (com[port].usb_port != 0)) {  // zork COM port in use: read a byte from serial port
          flag = read(com[port].com_fd, &com[port].rcv_buffer[0], RCV_BUF_SIZE);
+         if(tcp_mode[port] == TCP_CLIENT) {  // a socket: EOF or a hard error means the connection is gone
+            if(flag == 0) {
+               tcp_connection_lost(port, "closed by server");
+               return 0;
+            }
+            else if((flag < 0) && (errno != EAGAIN) && (errno != EWOULDBLOCK) && (errno != EINTR)) {
+               tcp_connection_lost(port, strerror(errno));
+               return 0;
+            }
+         }
          if(flag < 0) {  // !!!! com error or no serial data available - we should check errno()
             flag = com[port].rcv_byte_count = 0;
          }
@@ -9990,20 +10320,25 @@ void sendout(unsigned port, unsigned char val, int eom_flag)
 {
 unsigned long written;
 int flag;
-static long x = 0; 
+int i;
 
-   // Ssend data to the receiver.  
+   // Ssend data to the receiver.
    // We queue up data until end of message to reduce per-packet overhead.
    // If eom_flag == FLUSH_COM then send buffered chars without adding a new one
    // If eom_flag == 0, add char to buffer (sends buffer if full)
    // If eom_flag != 0, add char to buffer and send buffer
 
+   if(port >= NUM_COM_PORTS) return;
+   long &x = xmit_count[port];   // each port has its own output buffer and count
+
    if((port == RCVR_PORT) && (rcvr_type == NO_RCVR) && (enable_terminal == 0)) { // alternate ready/not ready each check
       return;
    }
-if((port == RCVR_PORT) && (rcvr_type == TIDE_RCVR) && (enable_terminal == 0)) { 
+if((port == RCVR_PORT) && (rcvr_type == TIDE_RCVR) && (enable_terminal == 0)) {
       return;
 }
+
+   if((tcp_mode[port] != TCP_NONE) && (com[port].com_fd < 0)) tcp_service(port);  // time to retry a lost connection?
 
    if(com[port].com_fd < 0) return;
 
@@ -10032,6 +10367,29 @@ if((port == RCVR_PORT) && (rcvr_type == TIDE_RCVR) && (enable_terminal == 0)) {
    if((x < (long) XMIT_BUF_SIZE) && (eom_flag == ADD_CHAR)) return;
 
    update_pwm();   // if doing pwm temperature control
+
+   if(tcp_mode[port] == TCP_SERVER) {  // send the message to every connected client
+      tcp_accept_clients(port);
+      for(i=0; i<TCP_MAX_CLIENTS; i++) {
+         if(tcp_client_fd[port][i] < 0) continue;
+         flag = send(tcp_client_fd[port][i], com[port].xmit_buffer, x, TCP_SEND_FLAGS);
+         if(flag != x) {  // client is not keeping up or has gone away: drop it
+            if(flag < 0) tcp_drop_client(port, i, strerror(errno));
+            else         tcp_drop_client(port, i, "short write");
+         }
+      }
+      x = 0;   // with no clients connected,  output is discarded
+      return;
+   }
+   else if(tcp_mode[port] == TCP_CLIENT) {
+      flag = send(com[port].com_fd, com[port].xmit_buffer, x, TCP_SEND_FLAGS);
+      if(flag == x) ;   // sent OK
+      else if((flag < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK))) ;  // socket buffer full: drop this message
+      else if(flag < 0) tcp_connection_lost(port, strerror(errno));
+      else              tcp_connection_lost(port, "short write");
+      x = 0;
+      return;
+   }
 
    if(1 || (com[port].com_port != 0) || (com[port].usb_port != 0)) {   // zork COM port in use: send bytes via serial port
       flag = write(com[port].com_fd, com[port].xmit_buffer, x);
