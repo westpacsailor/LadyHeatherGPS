@@ -542,8 +542,12 @@
 //   directly, for example:
 //       gpsd -N tcp://heather_host:10110
 //   Data that the connected programs send to Heather is ignored.  A program
-//   that disconnects, or that stops reading the data, is dropped without
-//   affecting the others.  When no programs are connected the data is
+//   that disconnects is dropped right away, without affecting the others.
+//   A program that stops reading the data (for instance it hangs or is
+//   paused) is dropped once its data has gone unacknowledged for a minute.
+//   Its own receive buffer has to fill up first, so at NMEA data rates this
+//   usually happens 5 to 15 minutes after it stopped reading.  When no
+//   programs are connected the data is
 //   discarded.  If the port can not be opened (for instance another program
 //   is already using it) Heather keeps trying about every 15 seconds.
 //
@@ -9621,6 +9625,14 @@ void SendBreak(unsigned port)
 //  discarded.  A client that cannot keep up, or that closes its connection,
 //  is dropped without affecting the other clients.
 //
+//  A client that stops reading (a hung program, a paused process) is found
+//  by watching how much sent data it has not acknowledged.  A healthy client
+//  acknowledges each message within milliseconds; if unacknowledged data has
+//  been waiting for TCP_STALL_MSECS the client is dropped.  (The client's own
+//  receive buffer has to fill up first,  which takes a few minutes at NMEA
+//  data rates,  so the drop comes that long plus TCP_STALL_MSECS after the
+//  client stopped reading.)
+//
 
 #define TCP_NONE   0               // tcp_mode[] values
 #define TCP_CLIENT 1
@@ -9631,6 +9643,7 @@ void SendBreak(unsigned port)
 #define TCP_RETRY_MSECS      15000.0  // retry interval for failed connects / listens
 #define TCP_DEFAULT_PORT     45000 // default port for client mode
 #define TCP_DEFAULT_LISTEN   10110 // default port for server mode (NMEA over TCP)
+#define TCP_STALL_MSECS      60000.0  // drop a server mode client whose sent data stays unacknowledged this long
 
 // status messages go to stdout,  flushed so they show up in a redirected log right away
 #define TCP_LOG(...) do { printf(__VA_ARGS__); fflush(stdout); } while(0)
@@ -9646,7 +9659,29 @@ int tcp_was_connected[NUM_COM_PORTS];    // client port has connected at least o
 double tcp_retry_time[NUM_COM_PORTS];    // when to retry a failed connect/listen
 int tcp_client_fd[NUM_COM_PORTS][TCP_MAX_CLIENTS];  // server mode client sockets (-1 = unused)
 int tcp_client_init;                     // flag set once tcp_client_fd[] has been set to -1
+double tcp_stall_since[NUM_COM_PORTS][TCP_MAX_CLIENTS];  // when unacknowledged data was first seen (0 = none)
 long xmit_count[NUM_COM_PORTS];          // number of chars in each port's xmit_buffer
+
+
+int tcp_unacked_bytes(int fd)
+{
+int n;
+
+   // Returns the number of bytes sent on a socket that the peer has not yet
+   // acknowledged (or has not been sent yet),  or -1 if the OS can't tell us.
+   n = 0;
+   #if defined(__linux__) && defined(TIOCOUTQ)
+      if(ioctl(fd, TIOCOUTQ, &n) < 0) return (-1);   // same as SIOCOUTQ: unsent + unacked
+   #elif defined(SO_NWRITE)   // macOS
+      socklen_t len = sizeof(n);
+      if(getsockopt(fd, SOL_SOCKET, SO_NWRITE, &n, &len) < 0) return (-1);
+   #elif defined(FIONWRITE)   // FreeBSD
+      if(ioctl(fd, FIONWRITE, &n) < 0) return (-1);
+   #else
+      return (-1);
+   #endif
+   return n;
+}
 
 
 void tcp_init_tables()
@@ -9763,6 +9798,7 @@ int i;
 
       tcp_set_nonblocking(fd);
       tcp_client_fd[port][i] = fd;
+      tcp_stall_since[port][i] = 0.0;
       TCP_LOG("tcp[%d]: client %d connected\n", port, i);
    }
 }
@@ -10401,9 +10437,22 @@ if((port == RCVR_PORT) && (rcvr_type == TIDE_RCVR) && (enable_terminal == 0)) {
    update_pwm();   // if doing pwm temperature control
 
    if(tcp_mode[port] == TCP_SERVER) {  // send the message to every connected client
+      double now = GetMsecs();
+      int unacked;
       tcp_accept_clients(port);
       for(i=0; i<TCP_MAX_CLIENTS; i++) {
          if(tcp_client_fd[port][i] < 0) continue;
+
+         unacked = tcp_unacked_bytes(tcp_client_fd[port][i]);
+         if(unacked > 0) {  // earlier data not yet acknowledged
+            if(tcp_stall_since[port][i] <= 0.0) tcp_stall_since[port][i] = now;
+            else if((now - tcp_stall_since[port][i]) >= TCP_STALL_MSECS) {
+               tcp_drop_client(port, i, "stalled: not reading its data");
+               continue;
+            }
+         }
+         else tcp_stall_since[port][i] = 0.0;  // all caught up (or unknown)
+
          flag = send(tcp_client_fd[port][i], com[port].xmit_buffer, x, TCP_SEND_FLAGS);
          if(flag != x) {  // client is not keeping up or has gone away: drop it
             if(flag < 0) tcp_drop_client(port, i, strerror(errno));
