@@ -47,7 +47,7 @@
   #define WINDOWS     // #define this for WIN32 environment
 #endif
 
-#define VERSION "6.14-MGJ1"
+#define VERSION "6.14-MGJ2"
 
 //
 //   "Magic" numbers (mostly used as function args and returns)
