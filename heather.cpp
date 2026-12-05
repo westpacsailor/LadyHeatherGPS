@@ -509,11 +509,43 @@
 //
 //   Where "device" can be an IP address AND a non-optional port number.
 //   Heather uses the presence of a ':' in the device parameter to recognize
-//   that it is a IP address.  The IP address must lead to a connection that
-//   is lisenting for data, otherwise Heather can lock up waiting for the
-//   connection or a timeout occurs.
+//   that it is a IP address.  Heather connects to the address as a TCP
+//   client, so something must be listening for the connection there.
 //       /ei=123.135.146.157:45000
 //       /ei=example.com:45000
+//       /ei=[2001:db8::1]:45000     (IPv6 address in brackets)
+//
+//   Under Windows the IP address must lead to a connection that is listening
+//   for data, otherwise Heather can lock up waiting for the connection or a
+//   timeout occurs.
+//
+//   Under Linux, macOS and FreeBSD Heather waits up to about 3 seconds for
+//   the connection.  If it cannot connect, or the connection is lost later
+//   (for instance the program at the other end is closed or restarted),
+//   Heather keeps running and tries to connect again about every 15
+//   seconds.  Data sent to the port while it is not connected is discarded.
+//   The one exception is the main receiver port (/er or /ip=): if Heather
+//   cannot connect to the receiver when it starts, it exits with an error as
+//   before.  Once it has connected, a lost receiver connection is retried
+//   like the other ports.
+//
+//   Linux, macOS and FreeBSD only:  Heather can also be the TCP server for
+//   an output port, so that other programs connect to Heather:
+//       /ek=listen:10110
+//       /ek=listen          (uses the default port 10110)
+//
+//   Heather listens on the given port on all of the computer's IPv4 and
+//   IPv6 addresses.  Up to 8 programs can connect at the same time, and
+//   each one gets a copy of all the data sent to the port.  This is handy
+//   for the /ek NMEA echo port: programs such as gpsd, OpenCPN or a
+//   planetarium program can connect to Heather and read the NMEA sentences
+//   directly, for example:
+//       gpsd -N tcp://heather_host:10110
+//   Data that the connected programs send to Heather is ignored.  A program
+//   that disconnects, or that stops reading the data, is dropped without
+//   affecting the others.  When no programs are connected the data is
+//   discarded.  If the port can not be opened (for instance another program
+//   is already using it) Heather keeps trying about every 15 seconds.
 //
 //   Where "device" is a Linux style device name:
 //       /ei=/dev/ttyUSB0
@@ -23165,6 +23197,11 @@ int fs_help;
          "   /e?[=port]       - enable extra com port\r\n"
          "                      ?: D=DAC  E=ECHO  F=FAN  I=TICC  K=NMEA  N=ENVIRONMENTAL sensor\r\n"
          "                         T=TRACKING     R=RECEIVER\r\n"
+         "                      port: 1  1u  2,9600:8:N:1  /dev/ttyUSB0  host:port (TCP client)\r\n"
+#ifndef WINDOWS
+         "                            listen[:port] (TCP server, default port 10110)\r\n"
+         "                      e.g. /ek=listen:10110 serves NMEA to up to 8 TCP clients\r\n"
+#endif
          "   /e               - do not log message/time Errors and state changes\r\n"
 #ifdef USE_X11
          "   /f               - start in Fullscreen mode\r\n"
