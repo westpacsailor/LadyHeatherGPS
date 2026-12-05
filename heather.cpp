@@ -545,8 +545,9 @@
 //   that disconnects is dropped right away, without affecting the others.
 //   A program that stops reading the data (for instance it hangs or is
 //   paused) is dropped once its data has gone unacknowledged for a minute.
-//   Its own receive buffer has to fill up first, so at NMEA data rates this
-//   usually happens 5 to 15 minutes after it stopped reading.  When no
+//   Its own computer keeps accepting data into a receive buffer first, and
+//   at NMEA data rates filling that can take from a minute to many hours,
+//   depending on the program and operating system.  When no
 //   programs are connected the data is
 //   discarded.  If the port can not be opened (for instance another program
 //   is already using it) Heather keeps trying about every 15 seconds.
@@ -9628,10 +9629,11 @@ void SendBreak(unsigned port)
 //  A client that stops reading (a hung program, a paused process) is found
 //  by watching how much sent data it has not acknowledged.  A healthy client
 //  acknowledges each message within milliseconds; if unacknowledged data has
-//  been waiting for TCP_STALL_MSECS the client is dropped.  (The client's own
-//  receive buffer has to fill up first,  which takes a few minutes at NMEA
-//  data rates,  so the drop comes that long plus TCP_STALL_MSECS after the
-//  client stopped reading.)
+//  been waiting for TCP_STALL_MSECS the client is dropped.  (The client's
+//  kernel acknowledges data into its own receive buffer until that is full,
+//  which at NMEA rates takes from a minute to hours depending on the client
+//  OS buffer limits,  so the drop comes that long plus TCP_STALL_MSECS
+//  after the client stopped reading.)
 //
 
 #define TCP_NONE   0               // tcp_mode[] values
